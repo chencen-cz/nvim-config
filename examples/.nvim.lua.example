@@ -1,0 +1,133 @@
+-- Example project-local Neovim configuration (.nvim.lua)
+-- Copy to your repository root as `.nvim.lua` (add `.nvim.lua` to `.git/info/exclude`).
+-- Neovim will prompt you once via `:trust` because `exrc = true` is enabled.
+
+local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h")
+local root_posix = root:gsub("\\", "/")
+
+-----------------------------------------------------------------------
+-- 1. Switch between multiple compile_commands.json targets (<leader>cc)
+-----------------------------------------------------------------------
+local llvm_bin = vim.g.llvm_bin or vim.env.NVIM_LLVM_BIN
+local clangd_bin = "clangd"
+if vim.fn.executable("clangd") == 0 and llvm_bin and llvm_bin ~= "" then
+  local exe = vim.fn.has("win32") == 1 and "clangd.exe" or "clangd"
+  local candidate = vim.fs.joinpath(llvm_bin, exe)
+  if vim.fn.executable(candidate) == 1 then
+    clangd_bin = candidate
+  end
+end
+
+local compile_dbs = {
+  { label = "app", dir = root_posix .. "/app/build" },
+  { label = "bootloader", dir = root_posix .. "/bootloader/build" },
+  { label = "host-tests", dir = root_posix .. "/build/host-tests" },
+}
+
+local function apply_clangd_db(db, restart)
+  vim.g.clangd_db_label = db.label
+  vim.lsp.config("clangd", {
+    cmd = {
+      clangd_bin,
+      "--compile-commands-dir=" .. db.dir,
+      "--background-index",
+      "--background-index-priority=low",
+      "--j=2",
+      "--limit-results=100",
+      "--limit-references=1000",
+      "--pch-storage=memory",
+      "--clang-tidy=false",
+      "--header-insertion=never",
+      "--completion-style=detailed",
+    },
+    filetypes = { "c", "cpp", "objc", "objcpp", "cuda" },
+    root_markers = { "CMakeLists.txt", "Makefile", ".git" },
+  })
+
+  if restart then
+    for _, client in ipairs(vim.lsp.get_clients({ name = "clangd" })) do
+      client:stop(true)
+    end
+    vim.defer_fn(function()
+      vim.lsp.enable("clangd")
+      for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+        if vim.api.nvim_buf_is_loaded(buf) then
+          local ft = vim.bo[buf].filetype
+          if ft == "c" or ft == "cpp" then
+            vim.api.nvim_buf_call(buf, function()
+              vim.cmd("silent! edit")
+            end)
+          end
+        end
+      end
+      vim.notify("clangd switched to: " .. db.label .. " (" .. db.dir .. ")", vim.log.levels.INFO)
+    end, 250)
+  end
+end
+
+apply_clangd_db(compile_dbs[1], false)
+
+vim.keymap.set("n", "<leader>cc", function()
+  vim.ui.select(compile_dbs, {
+    prompt = "Select clangd compile_commands.json:",
+    format_item = function(item)
+      local mark = (vim.g.clangd_db_label == item.label) and " * " or "   "
+      return string.format("%s%-14s  (%s)", mark, item.label, item.dir)
+    end,
+  }, function(choice)
+    if choice then
+      apply_clangd_db(choice, true)
+    end
+  end)
+end, { desc = "Clangd: Switch compile_commands.json" })
+
+-----------------------------------------------------------------------
+-- 2. Project-specific search exclusions for fzf-lua
+-----------------------------------------------------------------------
+local excluded_globs = {
+  ".git",
+  ".cache",
+  "build",
+  "out",
+  "coverage",
+}
+
+local ok_fzf, fzf = pcall(require, "fzf-lua")
+if ok_fzf then
+  local fd_parts = { "--color=never --type f --hidden --follow" }
+  local rg_parts = { "--column --line-number --no-heading --color=always --smart-case --max-columns=4096" }
+  for _, pat in ipairs(excluded_globs) do
+    table.insert(fd_parts, string.format('--exclude "%s"', pat))
+    table.insert(rg_parts, string.format('-g "!%s/**"', pat))
+  end
+  table.insert(rg_parts, "-e")
+
+  fzf.setup({
+    files = { fd_opts = table.concat(fd_parts, " ") },
+    grep = { rg_opts = table.concat(rg_parts, " ") },
+  })
+end
+
+-----------------------------------------------------------------------
+-- 3. Async build & test tasks (<leader>tr / <leader>tt / <leader>ts)
+-----------------------------------------------------------------------
+local tasks = require("config.tasks")
+
+local task_menu = {
+  { label = "Build all", cmd = { "make", "all" }, cwd = root },
+  { label = "Run unit tests", cmd = { "make", "test" }, cwd = root },
+  { label = "Clean", cmd = { "make", "clean" }, cwd = root },
+}
+
+vim.keymap.set("n", "<leader>tr", function()
+  vim.ui.select(task_menu, {
+    prompt = "Run Project Task:",
+    format_item = function(item) return item.label end,
+  }, function(choice)
+    if choice then
+      tasks.run({ title = choice.label, cmd = choice.cmd, cwd = choice.cwd })
+    end
+  end)
+end, { desc = "Tasks: Run build/test menu" })
+
+vim.keymap.set("n", "<leader>ts", tasks.stop, { desc = "Tasks: Stop running task" })
